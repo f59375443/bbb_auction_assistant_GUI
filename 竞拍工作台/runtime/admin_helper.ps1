@@ -63,7 +63,18 @@ New-Item -ItemType Directory -Path $Req -Force | Out-Null
 New-Item -ItemType Directory -Path $Rsp -Force | Out-Null
 [AW]::SetProcessDPIAware() | Out-Null
 $log=Join-Path $IpcDir 'helper.log'
-Set-Content -LiteralPath (Join-Path $IpcDir 'ready.txt') -Value $PID -Encoding ASCII
+# Hold the marker open for the entire lifetime. Only one writer per IPC directory.
+$ready=Join-Path $IpcDir 'ready.txt'
+try {
+ $lease=[IO.File]::Open($ready,'Create','Write','Read')
+} catch [IO.IOException] {
+ if (($_.Exception.GetBaseException().HResult -band 65535) -eq 32) { return }
+ throw
+}
+try {
+$pidBytes=[Text.Encoding]::ASCII.GetBytes([string]$PID)
+$lease.Write($pidBytes,0,$pidBytes.Length)
+$lease.Flush()
 Add-Content -LiteralPath $log -Value ("[{0}] helper started pid={1} user={2}" -f (Get-Date).ToString('HH:mm:ss'),$PID,$env:USERNAME) -Encoding UTF8
 $stop=Join-Path $IpcDir 'stop.flag'
 $appRoot=Split-Path -Parent $PSScriptRoot
@@ -74,10 +85,14 @@ while(-not (Test-Path -LiteralPath $stop)){
  if($files.Count -eq 0){Start-Sleep -Milliseconds 25;continue}
  foreach($f in $files){
   if(Test-Path -LiteralPath $stop){break}
+  # Claim before executing. A failed reply must never replay an input.
+  $claimed=$f.FullName+'.processing'
+  try { [IO.File]::Move($f.FullName,$claimed) }
+  catch [IO.FileNotFoundException] { continue }
   $out=Join-Path $Rsp ('rsp_'+$f.BaseName.Substring(4)+'.json')
   $res=[ordered]@{ok=$false;cmd='';error='';time=(Get-Date).ToString('HH:mm:ss')}
   try{
-   $q=Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+   $q=Get-Content -LiteralPath $claimed -Raw -Encoding UTF8 | ConvertFrom-Json
     $res.cmd=[string]$q.cmd
     $h=(Get-Process -Name BH3 -ErrorAction Stop | Select-Object -First 1).MainWindowHandle
     if($h -eq [IntPtr]::Zero){throw 'window handle zero'}
@@ -91,11 +106,23 @@ while(-not (Test-Path -LiteralPath $stop)){
     'ping' { $r=New-Object AW+RECT; [AW]::GetWindowRect($h,[ref]$r)|Out-Null; $res.ok=$true; $res.rect=@($r.Left,$r.Top,$r.Right,$r.Bottom); $res.fg=[int64][AW]::GetForegroundWindow() }
     'shot' {
       $r=New-Object AW+RECT; [AW]::GetWindowRect($h,[ref]$r)|Out-Null; $w=$r.Right-$r.Left; $hh=$r.Bottom-$r.Top
-      $bmp=New-Object System.Drawing.Bitmap $w,$hh; $g=[System.Drawing.Graphics]::FromImage($bmp); $dc=$g.GetHdc(); $ok=[AW]::PrintWindow($h,$dc,2); $g.ReleaseHdc($dc); $g.Dispose()
       $shotPath=[IO.Path]::GetFullPath([string]$q.path)
       if(-not $shotPath.StartsWith($capturesRoot+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'shot path must stay inside local captures'}
       $dir=Split-Path -Parent $shotPath; if($dir -and -not (Test-Path -LiteralPath $dir)){New-Item -ItemType Directory -Path $dir -Force|Out-Null}
-      $bmp.Save($shotPath,[System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose(); $res.ok=[bool]$ok; $res.path=$shotPath; $res.w=$w; $res.h=$hh; $res.fg=[int64][AW]::GetForegroundWindow()
+      $bmp=[System.Drawing.Bitmap]::new($w,$hh)
+      try {
+        $g=[System.Drawing.Graphics]::FromImage($bmp)
+        try {
+          $dc=$g.GetHdc()
+          try { $ok=[AW]::PrintWindow($h,$dc,2) }
+          finally { $g.ReleaseHdc($dc) }
+        } finally { $g.Dispose() }
+        if(-not $ok){ throw 'PrintWindow failed' }
+        $stream=[IO.File]::Open($shotPath,'Create','Write','None')
+        try { $bmp.Save($stream,[System.Drawing.Imaging.ImageFormat]::Png) }
+        finally { $stream.Dispose() }
+      } finally { $bmp.Dispose() }
+      $res.ok=$true; $res.path=$shotPath; $res.w=$w; $res.h=$hh; $res.fg=[int64][AW]::GetForegroundWindow()
     }
     'click' {
       $fg=$true; $x=[int]$q.x; $y=[int]$q.y; [AW]::SetCursorPos($x-1,$y-1)|Out-Null; Start-Sleep -Milliseconds 45; [AW]::SetCursorPos($x,$y)|Out-Null; Start-Sleep -Milliseconds 80
@@ -120,9 +147,19 @@ while(-not (Test-Path -LiteralPath $stop)){
    }
   }catch{ $res.ok=$false; if(-not $res.error){$res.error=$_.Exception.Message} }
   try{
-   $tmp=$out+'.tmp'; [System.IO.File]::WriteAllText($tmp,($res|ConvertTo-Json -Depth 5 -Compress),(New-Object System.Text.UTF8Encoding($false))); Move-Item -LiteralPath $tmp -Destination $out -Force; Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
-   Add-Content -LiteralPath $log -Value ("[{0}] {1} ok={2} {3}" -f $res.time,$res.cmd,$res.ok,$res.error) -Encoding UTF8
-  }catch{}
+   $tmp=$out+'.tmp'
+   [IO.File]::WriteAllText($tmp,($res|ConvertTo-Json -Depth 5 -Compress),[Text.UTF8Encoding]::new($false))
+   [IO.File]::Move($tmp,$out)
+  } catch {
+   $res.ok=$false
+   $res.error="Cannot publish reply: $($_.Exception.Message)"
+  } finally {
+   Remove-Item -LiteralPath $claimed -Force -ErrorAction SilentlyContinue
+  }
+  Add-Content -LiteralPath $log -Value ("[{0}] {1} ok={2} {3}" -f $res.time,$res.cmd,$res.ok,$res.error) -Encoding UTF8 -ErrorAction SilentlyContinue
  }
 }
-try{Remove-Item -LiteralPath (Join-Path $IpcDir 'ready.txt') -Force -ErrorAction SilentlyContinue}catch{}
+} finally {
+ $lease.Dispose()
+ Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
+}
